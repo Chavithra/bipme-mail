@@ -1,0 +1,150 @@
+---
+# Prepare and harden the Debian VM for Stalwart Mail Server:
+# wait for SSH & cloud-init, force IPv4 APT (Outscale subnets lack IPv6 routing),
+# set hostname, disable conflicting MTAs, and configure UFW firewall.
+- name: Prepare and harden the Debian mail host
+  hosts: mail
+  gather_facts: false
+  become: true
+
+  tasks:
+    # -----------------------------------------------------------------------
+    # Wait for VM readiness (matching bipme-infra/k8s-setup/bastion-setup.yaml)
+    # -----------------------------------------------------------------------
+    - name: Wait for the mail VM to accept SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Check whether cloud-init is installed
+      ansible.builtin.shell: command -v cloud-init
+      args:
+        executable: /bin/bash
+      register: cloud_init_bin
+      changed_when: false
+      failed_when: false
+
+    - name: Wait for cloud-init to finish
+      ansible.builtin.command: cloud-init status --wait
+      register: cloud_init_status
+      changed_when: false
+      failed_when: false
+      timeout: 900
+      when: cloud_init_bin.rc == 0
+
+    - name: Warn when cloud-init reported an error
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: cloud-init finished with an error
+          (rc={{ cloud_init_status.rc }}: {{ cloud_init_status.stdout | default('') | trim }}).
+          Continuing; inspect it with `sudo cat /var/log/cloud-init-output.log` on the server.
+      when:
+        - cloud_init_status is not skipped
+        - cloud_init_status.rc not in [0, 2]
+
+    # -----------------------------------------------------------------------
+    # Base Debian system & APT
+    # -----------------------------------------------------------------------
+    # Outscale subnets have no IPv6 route; without this, apt stalls on IPv6 mirrors.
+    - name: Force APT to use IPv4
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/99force-ipv4
+        content: |
+          Acquire::ForceIPv4 "true";
+        mode: '0644'
+
+    - name: Update the APT cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 300
+      register: apt_cache
+      retries: 5
+      delay: 10
+      until: apt_cache is succeeded
+
+    - name: Upgrade installed Debian packages
+      ansible.builtin.apt:
+        upgrade: safe
+        lock_timeout: 300
+      when: mail_upgrade_packages | default(true) | bool
+
+    - name: Install base tooling and security packages
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - chrony
+          - curl
+          - dnsutils
+          - jq
+          - openssl
+          - tar
+          - ufw
+          - unattended-upgrades
+          - xz-utils
+        state: present
+        lock_timeout: 300
+
+    - name: Enable and start chrony time synchronization
+      ansible.builtin.systemd:
+        name: chrony
+        enabled: true
+        state: started
+
+    # -----------------------------------------------------------------------
+    # Hostname & conflicting MTA cleanup
+    # -----------------------------------------------------------------------
+    - name: Set system hostname to mail FQDN
+      ansible.builtin.hostname:
+        name: "{{ mail_fqdn }}"
+
+    - name: Ensure /etc/hosts resolves mail FQDN locally
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '^127\.0\.1\.1\s+'
+        line: "127.0.1.1 {{ mail_fqdn }} {{ mail_fqdn.split('.')[0] }}"
+        create: true
+        mode: '0644'
+
+    - name: Check for conflicting system MTA services
+      ansible.builtin.shell: |
+        systemctl list-unit-files --type=service --no-legend | awk '{print $1}' | grep -E '^(exim4|postfix|sendmail)\.service$' || true
+      args:
+        executable: /bin/bash
+      register: legacy_mtas
+      changed_when: false
+
+    - name: Stop and disable conflicting system MTAs
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+        masked: true
+      loop: "{{ legacy_mtas.stdout_lines }}"
+      when: legacy_mtas.stdout_lines | length > 0
+
+    # -----------------------------------------------------------------------
+    # Host firewall (UFW)
+    # -----------------------------------------------------------------------
+    - name: Allow SSH and mail ports through UFW
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop:
+        - "22"
+        - "25"
+        - "443"
+        - "465"
+        - "587"
+        - "993"
+
+    - name: Enable UFW with default-deny incoming policy
+      community.general.ufw:
+        state: enabled
+        policy: deny
+        direction: incoming
+
+    - name: Ensure UFW default-allow outgoing policy
+      community.general.ufw:
+        policy: allow
+        direction: outgoing

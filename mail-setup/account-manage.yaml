@@ -1,0 +1,135 @@
+---
+# Day-2 mailbox management via stalwart-cli over local loopback API (http://127.0.0.1:8080).
+# Invoked by Makefile targets:
+#   make mail-account-list
+#   make mail-account-add USER=noreply PASS=... [DESC="..."]
+#   make mail-account-remove USER=noreply CONFIRM=yes
+- name: Manage Stalwart mail accounts
+  hosts: mail
+  gather_facts: false
+  become: true
+
+  vars:
+    stalwart_local_url: "http://127.0.0.1:8080"
+    account_action: "list"
+    account_user: ""
+    account_pass: ""
+    account_desc: ""
+
+  tasks:
+    - name: Validate account_action
+      ansible.builtin.assert:
+        that:
+          - account_action in ['list', 'add', 'remove']
+        fail_msg: "account_action must be one of: list, add, remove."
+
+    - name: List accounts
+      when: account_action == 'list'
+      block:
+        - name: Query accounts from Stalwart
+          ansible.builtin.command:
+            cmd: "/usr/local/bin/stalwart-cli query Account --fields id,name,emailAddress,description"
+          environment:
+            STALWART_URL: "{{ stalwart_local_url }}"
+            STALWART_USER: "{{ mail_admin_user }}@{{ mail_domain }}"
+            STALWART_PASSWORD: "{{ mail_admin_password }}"
+          register: account_list_out
+          changed_when: false
+          no_log: true
+
+        - name: Show accounts
+          ansible.builtin.debug:
+            msg: "{{ account_list_out.stdout_lines }}"
+
+    - name: Add or update an account
+      when: account_action == 'add'
+      block:
+        - name: Validate add parameters
+          ansible.builtin.assert:
+            that:
+              - account_user | length > 0
+              - account_pass | length >= 8
+            fail_msg: "Provide USER=<local-part> and PASS=<password >= 8 chars>."
+
+        - name: Normalize local part if full email was passed
+          ansible.builtin.set_fact:
+            target_local_user: "{{ account_user.split('@')[0] if '@' in account_user else account_user }}"
+
+        - name: Build single-account NDJSON plan
+          ansible.builtin.set_fact:
+            single_account_plan: >-
+              {{
+                ({"@type": "upsert", "object": "Domain", "matchOn": ["name"], "value": {"dom-primary": {"name": mail_domain, "enable": true}}} | tojson)
+                ~ "\n"
+                ~ ({"@type": "upsert", "object": "Account", "matchOn": ["name", "domainId"], "value": {"acct-target": {"@type": "User", "name": target_local_user, "domainId": "#dom-primary", "description": account_desc if (account_desc | length > 0) else target_local_user, "credentials": {"0": {"@type": "Password", "secret": account_pass}}}}} | tojson)
+              }}
+          no_log: true
+
+        - name: Upsert account via stalwart-cli apply
+          ansible.builtin.command:
+            cmd: "/usr/local/bin/stalwart-cli apply --stdin --json"
+            stdin: "{{ single_account_plan }}"
+          environment:
+            STALWART_URL: "{{ stalwart_local_url }}"
+            STALWART_USER: "{{ mail_admin_user }}@{{ mail_domain }}"
+            STALWART_PASSWORD: "{{ mail_admin_password }}"
+          register: account_apply
+          changed_when: >-
+            (account_apply.stdout_lines | last | from_json).done.created > 0 or
+            (account_apply.stdout_lines | last | from_json).done.destroyed > 0
+          no_log: true
+
+        - name: Confirm account upsert
+          ansible.builtin.debug:
+            msg: "Account '{{ target_local_user }}@{{ mail_domain }}' is configured."
+
+    - name: Remove an account
+      when: account_action == 'remove'
+      block:
+        - name: Validate remove parameters
+          ansible.builtin.assert:
+            that:
+              - account_user | length > 0
+              - (account_user.split('@')[0] if '@' in account_user else account_user) != mail_admin_user
+            fail_msg: "Provide USER=<local-part> and do not delete the primary admin account ({{ mail_admin_user }})."
+
+        - name: Normalize local part if full email was passed
+          ansible.builtin.set_fact:
+            target_local_user: "{{ account_user.split('@')[0] if '@' in account_user else account_user }}"
+
+        - name: Look up account ID by name
+          ansible.builtin.command:
+            cmd: "/usr/local/bin/stalwart-cli query Account --where name={{ target_local_user }} --fields id,name,emailAddress --json"
+          environment:
+            STALWART_URL: "{{ stalwart_local_url }}"
+            STALWART_USER: "{{ mail_admin_user }}@{{ mail_domain }}"
+            STALWART_PASSWORD: "{{ mail_admin_password }}"
+          register: account_lookup
+          changed_when: false
+          no_log: true
+
+        - name: Parse matching account ID
+          ansible.builtin.set_fact:
+            matching_account_ids: >-
+              {{ account_lookup.stdout_lines
+                 | map('from_json')
+                 | selectattr('emailAddress', 'equalto', target_local_user ~ '@' ~ mail_domain)
+                 | map(attribute='id')
+                 | list }}
+
+        - name: Delete matching account
+          ansible.builtin.command:
+            cmd: "/usr/local/bin/stalwart-cli delete Account --ids {{ matching_account_ids | join(',') }}"
+          environment:
+            STALWART_URL: "{{ stalwart_local_url }}"
+            STALWART_USER: "{{ mail_admin_user }}@{{ mail_domain }}"
+            STALWART_PASSWORD: "{{ mail_admin_password }}"
+          when: matching_account_ids | length > 0
+          no_log: true
+
+        - name: Report account removal result
+          ansible.builtin.debug:
+            msg: >-
+              {{ ('Removed ' ~ target_local_user ~ '@' ~ mail_domain)
+                 if (matching_account_ids | length > 0)
+                 else ('Account ' ~ target_local_user ~ '@' ~ mail_domain ~ ' not found (nothing to remove).') }}

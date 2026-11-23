@@ -1,0 +1,57 @@
+{%- set listeners = {
+  "http": {"name": "http", "protocol": "http", "bind": {"127.0.0.1:8080": true}, "useTls": false, "implicitTls": false},
+  "https": {"name": "https", "protocol": "http", "bind": {"0.0.0.0:443": true}, "useTls": true, "implicitTls": true},
+  "smtp": {"name": "smtp", "protocol": "smtp", "bind": {"0.0.0.0:25": true}, "useTls": true, "implicitTls": false},
+  "submissions": {"name": "submissions", "protocol": "smtp", "bind": {"0.0.0.0:465": true}, "useTls": true, "implicitTls": true},
+  "submission": {"name": "submission", "protocol": "smtp", "bind": {"0.0.0.0:587": true}, "useTls": true, "implicitTls": false},
+  "imaps": {"name": "imaps", "protocol": "imap", "bind": {"0.0.0.0:993": true}, "useTls": true, "implicitTls": true}
+} -%}
+{{ {"@type": "reconcile", "object": "NetworkListener", "matchOn": ["name"], "value": listeners} | tojson }}
+{%- set cidrs = admin_allowed_ip_ranges | default([]) -%}
+{%- if stalwart_webui_access == 'public' -%}
+{%- set http_val = {"enableHsts": true, "redirectRoot": "/admin", "allowedEndpoints": {"else": "200"}} -%}
+{%- elif stalwart_webui_access == 'admin_cidrs' and (cidrs | length > 0) -%}
+{%- set ns_http = namespace(conds=[]) -%}
+{%- for cidr in cidrs -%}
+{%- set ns_http.conds = ns_http.conds + ["is_ip_in_cidr(remote_ip, '" ~ cidr ~ "')"] -%}
+{%- endfor -%}
+{%- set http_val = {"enableHsts": true, "redirectRoot": "/admin", "allowedEndpoints": {"match": {"0": {"if": ns_http.conds | join(" || "), "then": "200"}}, "else": "404"}} -%}
+{%- else -%}
+{%- set http_val = {"enableHsts": true, "redirectRoot": none, "allowedEndpoints": {"else": "404"}} -%}
+{%- endif %}
+{{ {"@type": "update", "object": "Http", "value": http_val} | tojson }}
+{{ {"@type": "upsert", "object": "Domain", "matchOn": ["name"], "value": {"dom-primary": {"name": mail_domain, "description": team_name ~ " mail domain", "enable": true}}} | tojson }}
+{%- set ns_accts = namespace(items={
+  "acct-admin": {
+    "@type": "User",
+    "name": mail_admin_user,
+    "domainId": "#dom-primary",
+    "description": mail_admin_description | default("Mail Administrator"),
+    "credentials": {"0": {"@type": "Password", "secret": mail_admin_password}},
+    "roles": {"@type": "Admin"}
+  }
+}) -%}
+{%- for acct in (mail_accounts | default([])) -%}
+{%- if acct.name != mail_admin_user -%}
+{%- set entry = {
+  "@type": "User",
+  "name": acct.name,
+  "domainId": "#dom-primary",
+  "description": acct.description | default(acct.name),
+  "credentials": {"0": {"@type": "Password", "secret": acct.password}}
+} -%}
+{%- if acct.aliases is defined and (acct.aliases | length > 0) -%}
+{%- set ns_al = namespace(map={}) -%}
+{%- for al in acct.aliases -%}
+{%- set local_part = al.split("@")[0] if "@" in al else al -%}
+{%- set ns_al.map = ns_al.map | combine({(loop.index0 | string): {"enable": true, "name": local_part, "domainId": "#dom-primary"}}) -%}
+{%- endfor -%}
+{%- set entry = entry | combine({"aliases": ns_al.map}) -%}
+{%- endif -%}
+{%- if acct.quota_bytes is defined and acct.quota_bytes is not none -%}
+{%- set entry = entry | combine({"quotas": {"maxDiskQuota": (acct.quota_bytes | int)}}) -%}
+{%- endif -%}
+{%- set ns_accts.items = ns_accts.items | combine({("acct-" ~ loop.index): entry}) -%}
+{%- endif -%}
+{%- endfor %}
+{{ {"@type": "upsert", "object": "Account", "matchOn": ["name", "domainId"], "value": ns_accts.items} | tojson }}

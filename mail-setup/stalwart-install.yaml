@@ -1,0 +1,224 @@
+---
+# Install pinned Stalwart Mail Server and stalwart-cli binaries + systemd unit.
+- name: Install Stalwart Mail Server and CLI
+  hosts: mail
+  gather_facts: false
+  become: true
+
+  vars:
+    stalwart_arch: x86_64-unknown-linux-gnu
+    stalwart_bin_dir: /usr/local/bin
+    stalwart_conf_dir: /etc/stalwart
+    stalwart_data_dir: /var/lib/stalwart
+    stalwart_log_dir: /var/log/stalwart
+    stalwart_url: "https://github.com/stalwartlabs/stalwart/releases/download/{{ stalwart_version }}/stalwart-{{ stalwart_arch }}.tar.gz"
+    stalwart_cli_url: "https://github.com/stalwartlabs/cli/releases/download/{{ stalwart_cli_version }}/stalwart-cli-{{ stalwart_arch }}.tar.xz"
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Restart stalwart if already bootstrapped
+      ansible.builtin.systemd:
+        name: stalwart
+        state: restarted
+      when: stalwart_config_stat.stat.exists | default(false)
+
+  tasks:
+    - name: Create stalwart system group
+      ansible.builtin.group:
+        name: stalwart
+        system: true
+        state: present
+
+    - name: Create stalwart system user
+      ansible.builtin.user:
+        name: stalwart
+        group: stalwart
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+        state: present
+
+    - name: Create Stalwart FHS directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: stalwart
+        group: stalwart
+        mode: '0750'
+      loop:
+        - "{{ stalwart_conf_dir }}"
+        - "{{ stalwart_data_dir }}"
+        - "{{ stalwart_log_dir }}"
+
+    - name: Check whether Stalwart is already bootstrapped
+      ansible.builtin.stat:
+        path: "{{ stalwart_conf_dir }}/config.json"
+      register: stalwart_config_stat
+
+    # -----------------------------------------------------------------------
+    # Stalwart Server Binary
+    # -----------------------------------------------------------------------
+    - name: Read installed Stalwart server version marker
+      ansible.builtin.slurp:
+        src: "{{ stalwart_conf_dir }}/.stalwart-version"
+      register: installed_server_marker
+      failed_when: false
+
+    - name: Check whether /usr/local/bin/stalwart exists
+      ansible.builtin.stat:
+        path: "{{ stalwart_bin_dir }}/stalwart"
+      register: stalwart_bin_stat
+
+    - name: Set server install flag
+      ansible.builtin.set_fact:
+        stalwart_needs_install: >-
+          {{ (not stalwart_bin_stat.stat.exists)
+             or (installed_server_marker.content is not defined)
+             or ((installed_server_marker.content | b64decode | trim) != stalwart_version) }}
+
+    - name: Install Stalwart server {{ stalwart_version }}
+      when: stalwart_needs_install
+      block:
+        - name: Create temporary download directory for Stalwart server
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: stalwart-srv-
+          register: srv_tmp
+
+        - name: Download Stalwart server archive
+          ansible.builtin.get_url:
+            url: "{{ stalwart_url }}"
+            dest: "{{ srv_tmp.path }}/stalwart.tar.gz"
+            checksum: "{{ ('sha256:' ~ stalwart_sha256) if (stalwart_sha256 | default('') | length > 0) else omit }}"
+            mode: '0644'
+          register: srv_download
+          retries: 3
+          delay: 5
+          until: srv_download is succeeded
+
+        - name: Extract Stalwart server binary
+          ansible.builtin.unarchive:
+            src: "{{ srv_download.dest }}"
+            dest: "{{ srv_tmp.path }}"
+            remote_src: true
+
+        - name: Install /usr/local/bin/stalwart
+          ansible.builtin.copy:
+            src: "{{ srv_tmp.path }}/stalwart"
+            dest: "{{ stalwart_bin_dir }}/stalwart"
+            remote_src: true
+            owner: root
+            group: root
+            mode: '0755'
+          notify: Restart stalwart if already bootstrapped
+
+        - name: Record installed Stalwart server version
+          ansible.builtin.copy:
+            dest: "{{ stalwart_conf_dir }}/.stalwart-version"
+            content: "{{ stalwart_version }}\n"
+            owner: stalwart
+            group: stalwart
+            mode: '0640'
+      always:
+        - name: Remove Stalwart server download directory
+          ansible.builtin.file:
+            path: "{{ srv_tmp.path }}"
+            state: absent
+          when: srv_tmp.path is defined
+
+    # -----------------------------------------------------------------------
+    # Stalwart CLI Binary
+    # -----------------------------------------------------------------------
+    - name: Read installed stalwart-cli version marker
+      ansible.builtin.slurp:
+        src: "{{ stalwart_conf_dir }}/.stalwart-cli-version"
+      register: installed_cli_marker
+      failed_when: false
+
+    - name: Check whether /usr/local/bin/stalwart-cli exists
+      ansible.builtin.stat:
+        path: "{{ stalwart_bin_dir }}/stalwart-cli"
+      register: stalwart_cli_bin_stat
+
+    - name: Set CLI install flag
+      ansible.builtin.set_fact:
+        stalwart_cli_needs_install: >-
+          {{ (not stalwart_cli_bin_stat.stat.exists)
+             or (installed_cli_marker.content is not defined)
+             or ((installed_cli_marker.content | b64decode | trim) != stalwart_cli_version) }}
+
+    - name: Install stalwart-cli {{ stalwart_cli_version }}
+      when: stalwart_cli_needs_install
+      block:
+        - name: Create temporary download directory for stalwart-cli
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: stalwart-cli-
+          register: cli_tmp
+
+        - name: Download stalwart-cli archive
+          ansible.builtin.get_url:
+            url: "{{ stalwart_cli_url }}"
+            dest: "{{ cli_tmp.path }}/stalwart-cli.tar.xz"
+            checksum: "{{ ('sha256:' ~ stalwart_cli_sha256) if (stalwart_cli_sha256 | default('') | length > 0) else omit }}"
+            mode: '0644'
+          register: cli_download
+          retries: 3
+          delay: 5
+          until: cli_download is succeeded
+
+        - name: Extract stalwart-cli binary
+          ansible.builtin.command:
+            cmd: >-
+              tar -xJf {{ cli_download.dest }}
+              -C {{ cli_tmp.path }}
+              stalwart-cli-{{ stalwart_arch }}/stalwart-cli
+          changed_when: true
+
+        - name: Install /usr/local/bin/stalwart-cli
+          ansible.builtin.copy:
+            src: "{{ cli_tmp.path }}/stalwart-cli-{{ stalwart_arch }}/stalwart-cli"
+            dest: "{{ stalwart_bin_dir }}/stalwart-cli"
+            remote_src: true
+            owner: root
+            group: root
+            mode: '0755'
+
+        - name: Record installed stalwart-cli version
+          ansible.builtin.copy:
+            dest: "{{ stalwart_conf_dir }}/.stalwart-cli-version"
+            content: "{{ stalwart_cli_version }}\n"
+            owner: stalwart
+            group: stalwart
+            mode: '0640'
+      always:
+        - name: Remove stalwart-cli download directory
+          ansible.builtin.file:
+            path: "{{ cli_tmp.path }}"
+            state: absent
+          when: cli_tmp.path is defined
+
+    # -----------------------------------------------------------------------
+    # Systemd unit
+    # -----------------------------------------------------------------------
+    - name: Install stalwart systemd service unit
+      ansible.builtin.template:
+        src: templates/stalwart.service.j2
+        dest: /etc/systemd/system/stalwart.service
+        owner: root
+        group: root
+        mode: '0644'
+      notify:
+        - Reload systemd
+        - Restart stalwart if already bootstrapped
+
+    - name: Flush handlers before enabling service
+      ansible.builtin.meta: flush_handlers
+
+    - name: Ensure stalwart.service is enabled at boot
+      ansible.builtin.systemd:
+        name: stalwart
+        enabled: true

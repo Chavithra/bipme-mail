@@ -1,0 +1,55 @@
+---
+# Team & Environment Identity
+team_name: "bipme"
+deployment_env: "production"
+
+# ---------------------------------------------------------------------------
+# Pinned Stalwart Releases — see stalwart-install.yaml
+# ---------------------------------------------------------------------------
+stalwart_version: "v1.2.0"
+stalwart_sha256: "ee79b1552acc3c89e4354405c7a716874826e4db7537a4b32c7b1677e08688c8"
+
+stalwart_cli_version: "v2.0.0"
+stalwart_cli_sha256: "1cd3da6a9d7c0153a660346314e09d6e0536ab9b0440bf123a56d16d680926d2"
+
+# ---------------------------------------------------------------------------
+# Administration & Web UI Exposure
+# ---------------------------------------------------------------------------
+# Stalwart serves NO webmail. This controls access to the Admin Web UI (/admin)
+# over HTTPS (port 443):
+#   admin_cidrs   - allow https://<mail_fqdn>/admin only from admin_allowed_ip_ranges (404 to everyone else)
+#   public        - allow https://<mail_fqdn>/admin from any IP (protected by OAuth + auto-ban + optional 2FA)
+#   loopback_only - hide Web UI externally (404); administer via stalwart-cli / stalwart-cli tui over SSH
+stalwart_webui_access: "admin_cidrs"
+
+# Permanent administrator mailbox (<mail_admin_user>@<mail_domain>)
+mail_admin_user: "postmaster"
+mail_admin_password: "CHANGE_ME_STRONG_ADMIN_PASSWORD"
+mail_admin_description: "Mail Administrator"
+
+# ---------------------------------------------------------------------------
+# Additional Mailboxes (declarative)
+# ---------------------------------------------------------------------------
+# Uncomment and set strong passwords before `make setup-apply`, or add accounts
+# anytime later via `make mail-account-add USER=... PASS=...`.
+mail_accounts: []
+# mail_accounts:
+#   - name: "noreply"
+#     password: "CHANGE_ME_NOREPLY_PASSWORD"
+#     description: "Bipme Transactional Mailer (SMTPS 465)"
+#   - name: "contact"
+#     password: "CHANGE_ME_CONTACT_PASSWORD"
+#     description: "Contact & Support"
+#     aliases:
+#       - "support@bipme.link"
+#       - "hello@bipme.link"
+#     quota_bytes: 5368709120
+
+# ---------------------------------------------------------------------------
+# Route53 DNS Export & Debian Host Tuning
+# ---------------------------------------------------------------------------
+mail_dmarc_policy: "quarantine"
+mail_dmarc_rua: "postmaster@{{ mail_domain }}"
+
+# Run `apt upgrade` during host-setup.yaml. Set to false to skip package upgrades.
+mail_upgrade_packages: true

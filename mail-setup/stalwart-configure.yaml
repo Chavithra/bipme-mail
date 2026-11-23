@@ -1,0 +1,208 @@
+---
+# Headless bootstrap and idempotent declarative configuration of Stalwart Mail Server.
+- name: Bootstrap and configure Stalwart Mail Server
+  hosts: mail
+  gather_facts: false
+  become: true
+
+  vars:
+    stalwart_local_url: "http://127.0.0.1:8080"
+    stalwart_plan_path: "/tmp/stalwart-plan.ndjson"
+
+  tasks:
+    - name: Validate required configuration variables
+      ansible.builtin.assert:
+        that:
+          - mail_admin_user | default('') | length > 0
+          - mail_admin_password | default('') | length >= 8
+          - mail_admin_password != 'CHANGE_ME_STRONG_ADMIN_PASSWORD'
+          - stalwart_webui_access in ['admin_cidrs', 'public', 'loopback_only']
+          - mail_domain | default('') | length > 0
+          - mail_fqdn | default('') | length > 0
+        fail_msg: >-
+          Check mail-setup/group_vars/all/vars.yaml: ensure mail_admin_password is changed
+          from the example placeholder (>= 8 chars) and stalwart_webui_access is valid.
+
+    - name: Validate configured mail_accounts entries
+      ansible.builtin.assert:
+        that:
+          - item.name | default('') | length > 0
+          - item.password | default('') | length >= 8
+          - not (item.password is match('^(CHANGE_ME|REPLACE_WITH)'))
+        fail_msg: "Account '{{ item.name | default('unnamed') }}' in mail_accounts must have a non-placeholder password (>= 8 chars)."
+      loop: "{{ mail_accounts | default([]) }}"
+      loop_control:
+        label: "{{ item.name | default('unnamed') }}"
+      no_log: true
+
+    - name: Check whether Stalwart has already been bootstrapped
+      ansible.builtin.stat:
+        path: /etc/stalwart/config.json
+      register: stalwart_config_stat
+
+    # -----------------------------------------------------------------------
+    # First-time headless bootstrap (runs once when /etc/stalwart/config.json is absent)
+    # -----------------------------------------------------------------------
+    - name: Perform initial headless Stalwart bootstrap
+      when: not stalwart_config_stat.stat.exists
+      block:
+        - name: Generate ephemeral recovery admin password
+          ansible.builtin.command: openssl rand -hex 24
+          register: bootstrap_rand
+          changed_when: false
+          no_log: true
+
+        - name: Set ephemeral bootstrap credentials
+          ansible.builtin.set_fact:
+            bootstrap_admin_password: "{{ bootstrap_rand.stdout | trim }}"
+          no_log: true
+
+        - name: Write temporary stalwart.env with loopback bootstrap credentials
+          ansible.builtin.template:
+            src: templates/stalwart.env.j2
+            dest: /etc/stalwart/stalwart.env
+            owner: root
+            group: stalwart
+            mode: '0640'
+          vars:
+            stalwart_recovery_admin: "admin:{{ bootstrap_admin_password }}"
+          no_log: true
+
+        - name: Start stalwart in bootstrap mode
+          ansible.builtin.systemd:
+            name: stalwart
+            state: restarted
+
+        - name: Wait for Stalwart bootstrap listener on 127.0.0.1:8080
+          ansible.builtin.wait_for:
+            host: 127.0.0.1
+            port: 8080
+            timeout: 60
+
+        - name: Submit Bootstrap singleton via stalwart-cli
+          ansible.builtin.command:
+            cmd: >-
+              /usr/local/bin/stalwart-cli update Bootstrap
+              --field defaultHostname={{ mail_fqdn }}
+              --field defaultDomain={{ mail_domain }}
+              --field requestTlsCertificate=true
+              --field generateDkimKeys=true
+              --field 'dataStore={"@type":"RocksDb","path":"/var/lib/stalwart/"}'
+              --field 'blobStore={"@type":"Default"}'
+              --field 'searchStore={"@type":"Default"}'
+              --field 'inMemoryStore={"@type":"Default"}'
+              --field 'directory={"@type":"Internal"}'
+              --field 'tracer={"@type":"Log","path":"/var/log/stalwart/"}'
+              --field 'dnsServer={"@type":"Manual"}'
+          environment:
+            STALWART_URL: "{{ stalwart_local_url }}"
+            STALWART_USER: "admin"
+            STALWART_PASSWORD: "{{ bootstrap_admin_password }}"
+          no_log: true
+          changed_when: true
+
+        - name: Confirm /etc/stalwart/config.json was created by Bootstrap
+          ansible.builtin.stat:
+            path: /etc/stalwart/config.json
+          register: post_bootstrap_config
+          failed_when: not post_bootstrap_config.stat.exists
+
+        - name: Restart stalwart to exit bootstrap mode into normal mode
+          ansible.builtin.systemd:
+            name: stalwart
+            state: restarted
+
+        - name: Wait for Stalwart management API on 127.0.0.1:8080
+          ansible.builtin.wait_for:
+            host: 127.0.0.1
+            port: 8080
+            timeout: 60
+
+    - name: Ensure stalwart.service is running on re-runs
+      when: stalwart_config_stat.stat.exists
+      block:
+        - name: Ensure stalwart.service is started
+          ansible.builtin.systemd:
+            name: stalwart
+            state: started
+
+        - name: Wait for Stalwart management API on 127.0.0.1:8080
+          ansible.builtin.wait_for:
+            host: 127.0.0.1
+            port: 8080
+            timeout: 60
+
+    # -----------------------------------------------------------------------
+    # Declarative state convergence via stalwart-cli apply
+    # -----------------------------------------------------------------------
+    - name: Select active management credentials for declarative apply
+      ansible.builtin.set_fact:
+        active_cli_user: "{{ 'admin' if (not stalwart_config_stat.stat.exists) else (mail_admin_user ~ '@' ~ mail_domain) }}"
+        active_cli_pass: "{{ bootstrap_admin_password if (not stalwart_config_stat.stat.exists) else mail_admin_password }}"
+      no_log: true
+
+    - name: Apply declarative Stalwart NDJSON configuration plan
+      block:
+        - name: Render declarative NDJSON plan
+          ansible.builtin.template:
+            src: templates/stalwart-plan.ndjson.j2
+            dest: "{{ stalwart_plan_path }}"
+            owner: root
+            group: root
+            mode: '0600'
+          no_log: true
+
+        - name: Apply plan via stalwart-cli apply
+          ansible.builtin.command:
+            cmd: "/usr/local/bin/stalwart-cli apply --file {{ stalwart_plan_path }} --json"
+          environment:
+            STALWART_URL: "{{ stalwart_local_url }}"
+            STALWART_USER: "{{ active_cli_user }}"
+            STALWART_PASSWORD: "{{ active_cli_pass }}"
+          register: apply_result
+          changed_when: >-
+            (apply_result.stdout_lines | last | from_json).done.created > 0 or
+            (apply_result.stdout_lines | last | from_json).done.destroyed > 0
+          failed_when: apply_result.rc != 0
+          no_log: true
+      always:
+        - name: Remove temporary NDJSON plan containing credentials
+          ansible.builtin.file:
+            path: "{{ stalwart_plan_path }}"
+            state: absent
+
+    # -----------------------------------------------------------------------
+    # Retire STALWART_RECOVERY_ADMIN and activate listener changes
+    # -----------------------------------------------------------------------
+    - name: Write hardened stalwart.env without STALWART_RECOVERY_ADMIN
+      ansible.builtin.template:
+        src: templates/stalwart.env.j2
+        dest: /etc/stalwart/stalwart.env
+        owner: root
+        group: stalwart
+        mode: '0640'
+      vars:
+        stalwart_recovery_admin: ""
+      register: env_final
+
+    - name: Restart stalwart to apply listener bindings and retire recovery admin
+      ansible.builtin.systemd:
+        name: stalwart
+        state: restarted
+      when: env_final.changed or apply_result.changed or (not stalwart_config_stat.stat.exists)
+
+    - name: Wait for Stalwart management API after restart
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 8080
+        timeout: 60
+
+    - name: Verify permanent admin credentials work against Stalwart API
+      ansible.builtin.command:
+        cmd: "/usr/local/bin/stalwart-cli query Domain --json"
+      environment:
+        STALWART_URL: "{{ stalwart_local_url }}"
+        STALWART_USER: "{{ mail_admin_user }}@{{ mail_domain }}"
+        STALWART_PASSWORD: "{{ mail_admin_password }}"
+      changed_when: false
+      no_log: true

@@ -1,0 +1,15 @@
+---
+# Parent Playbook to set up the Stalwart Mail Server on Outscale Debian
+# Orchestrates host hardening, binary installation, headless configuration, and DNS export.
+
+- name: Import Host Setup Playbook
+  import_playbook: host-setup.yaml
+
+- name: Import Stalwart Installation Playbook
+  import_playbook: stalwart-install.yaml
+
+- name: Import Stalwart Configuration Playbook
+  import_playbook: stalwart-configure.yaml
+
+- name: Import Route53 DNS Export Playbook
+  import_playbook: dns-export.yaml

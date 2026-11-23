@@ -1,0 +1,34 @@
+# ARCHIVE
+*.tar.gz
+*.xz
+*.zip
+
+# ANTIGRAVITY-CLI
+.antigravitycli
+*.ini
+
+# CONFIG
+.env
+
+# DATABASE
+*.db
+*.mdb
+
+# GENERATED
+generated/
+
+# IDE
+.vscode
+
+# OS
+.DS_Store
+
+# PYTHON
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# USER
+data
+notes

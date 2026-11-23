@@ -1,0 +1,48 @@
+# ==============================================================================
+# Required Parameters (Must be set for every mail server deployment)
+# ==============================================================================
+
+# Team Identity (Used for prefixing cloud resources and descriptions)
+team_name = "bipme"
+
+# Outscale API Region
+region = "eu-west-2"
+
+# Outscale Machine Image (OMI) ID — Debian image matching the bipme-infra bastion
+mail_omi_id = "ami-c0e586e2"
+
+# Primary email domain hosted on this server
+mail_domain = "bipme.link"
+
+# Security: Allowed IP ranges for SSH access (TCP 22) — replace with your IP/CIDR
+admin_allowed_ip_ranges = ["203.0.113.10/32"]
+
+# Security: Local SSH private key file path (used for SSH access, Ansible, and keypair generation)
+ansible_ssh_private_key_file = "~/.ssh/id_ed25519"
+
+# ==============================================================================
+# Optional Parameters (Uncomment to override default values)
+# ==============================================================================
+
+# Hostname label (FQDN becomes "<mail_hostname>.<mail_domain>", default: "mail")
+# mail_hostname = "mail"
+
+# Environment Tagging (Default: "production")
+# environment = "production"
+
+# Custom Infrastructure Naming Overrides (Defaults: service_name="<team_name>.mail", keypair_name="<team_name>_mail_infra_keypair")
+# service_name = "bipme.mail"
+# keypair_name = "bipme_mail_infra_keypair"
+
+# Instance Machine Type (Outscale VM Profile — same default as bipme-infra bastion)
+# mail_vm_type = "tinav6.c2r2p2"
+
+# Root Volume Size in GB (gp2)
+# mail_root_volume_size = 30
+
+# Security: Allowed IP ranges for authenticated mail submission & IMAP (TCP 465, 587, 993)
+# mail_client_allowed_ip_ranges = ["0.0.0.0/0"]
+
+# Outscale Net & Subnet CIDRs (chosen to avoid overlap with bipme-infra 10.10.0.0/16 & 10.20.0.0/16)
+# net_cidr    = "10.30.0.0/16"
+# subnet_cidr = "10.30.1.0/24"

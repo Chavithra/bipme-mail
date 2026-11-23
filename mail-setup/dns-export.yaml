@@ -1,0 +1,143 @@
+---
+# Export live DNS records (including Stalwart's generated DKIM keys) into
+# bipme-mail/generated/route53-records.md for manual Route53 configuration.
+- name: Export Route53 DNS records and Outscale PTR guide
+  hosts: mail
+  gather_facts: false
+  become: false
+
+  vars:
+    stalwart_local_url: "http://127.0.0.1:8080"
+    generated_dir: "{{ playbook_dir }}/../generated"
+    generated_file: "{{ playbook_dir }}/../generated/route53-records.md"
+
+  tasks:
+    - name: Query primary domain ID from Stalwart
+      ansible.builtin.command:
+        cmd: "/usr/local/bin/stalwart-cli query Domain --where name={{ mail_domain }} --fields id,name --json"
+      environment:
+        STALWART_URL: "{{ stalwart_local_url }}"
+        STALWART_USER: "{{ mail_admin_user }}@{{ mail_domain }}"
+        STALWART_PASSWORD: "{{ mail_admin_password }}"
+      register: domain_query
+      changed_when: false
+      no_log: true
+
+    - name: Extract domain ID
+      ansible.builtin.set_fact:
+        stalwart_domain_id: "{{ (domain_query.stdout_lines | first | from_json).id }}"
+
+    - name: Fetch full domain object including generated DKIM zone data
+      ansible.builtin.command:
+        cmd: "/usr/local/bin/stalwart-cli get Domain {{ stalwart_domain_id }} --json"
+      environment:
+        STALWART_URL: "{{ stalwart_local_url }}"
+        STALWART_USER: "{{ mail_admin_user }}@{{ mail_domain }}"
+        STALWART_PASSWORD: "{{ mail_admin_password }}"
+      register: domain_obj
+      changed_when: false
+      no_log: true
+
+    - name: Parse zone file into AWS Route53 table rows
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, re, sys
+            zone = sys.stdin.read()
+            domain = sys.argv[1]
+            fqdn = sys.argv[2]
+            pub_ip = sys.argv[3]
+            dmarc_policy = sys.argv[4]
+            dmarc_rua = sys.argv[5]
+
+            def r53_quote(val):
+                val = val.strip()
+                if val.startswith('"') and val.endswith('"'):
+                    # Strip outer quotes to re-chunk cleanly at <=255 bytes per segment
+                    inner = re.sub(r'"\s+"', '', val[1:-1])
+                else:
+                    inner = val
+                chunks = [inner[i:i+250] for i in range(0, len(inner), 250)] or [""]
+                return " ".join(f'"{c}"' for c in chunks)
+
+            def norm_name(raw):
+                raw = raw.strip().rstrip('.')
+                if raw in ('@', '', domain):
+                    return domain
+                if raw.endswith('.' + domain):
+                    return raw
+                return f'{raw}.{domain}'
+
+            records = [
+                {"name": fqdn, "type": "A", "ttl": 300, "value": pub_ip},
+                {"name": domain, "type": "MX", "ttl": 300, "value": f"10 {fqdn}"},
+            ]
+            seen_spf = False
+            seen_dmarc = False
+
+            # Join multi-line parenthesized BIND entries before parsing lines
+            collapsed = re.sub(r'\(\s*([^)]*?)\s*\)', lambda m: re.sub(r'\s+', ' ', m.group(1)), zone, flags=re.S)
+            for line in collapsed.splitlines():
+                line = line.split(';', 1)[0].strip()
+                if not line or line.startswith('$'):
+                    continue
+                m = re.match(r'^(\S+)\s+(?:(\d+)\s+)?(?:IN\s+)?(TXT|MX|SRV|CNAME|CAA)\s+(.+)$', line, re.I)
+                if not m:
+                    continue
+                rname, rttl, rtype, rval = m.group(1), int(m.group(2) or 300), m.group(3).upper(), m.group(4).strip()
+                full_name = norm_name(rname)
+                if rtype == 'TXT':
+                    if '_domainkey' in full_name:
+                        records.append({"name": full_name, "type": "TXT", "ttl": rttl, "value": r53_quote(rval)})
+                    elif 'v=spf1' in rval.lower():
+                        seen_spf = True
+                        records.append({"name": full_name, "type": "TXT", "ttl": rttl, "value": r53_quote(f"v=spf1 mx a:{fqdn} -all")})
+                    elif '_dmarc' in full_name:
+                        seen_dmarc = True
+                        records.append({"name": full_name, "type": "TXT", "ttl": rttl, "value": r53_quote(f"v=DMARC1; p={dmarc_policy}; rua=mailto:{dmarc_rua}")})
+
+            if not seen_spf:
+                records.append({"name": domain, "type": "TXT", "ttl": 300, "value": r53_quote(f"v=spf1 mx a:{fqdn} -all")})
+            if not seen_dmarc:
+                records.append({"name": f"_dmarc.{domain}", "type": "TXT", "ttl": 300, "value": r53_quote(f"v=DMARC1; p={dmarc_policy}; rua=mailto:{dmarc_rua}")})
+
+            print(json.dumps(records))
+          - "{{ mail_domain }}"
+          - "{{ mail_fqdn }}"
+          - "{{ mail_public_ip }}"
+          - "{{ mail_dmarc_policy | default('quarantine') }}"
+          - "{{ mail_dmarc_rua | default('postmaster@' ~ mail_domain) }}"
+        stdin: "{{ (domain_obj.stdout | from_json).dnsZoneFile | default('') }}"
+      delegate_to: localhost
+      register: parsed_dns
+      changed_when: false
+
+    - name: Set DNS export facts
+      ansible.builtin.set_fact:
+        stalwart_zone_file: "{{ (domain_obj.stdout | from_json).dnsZoneFile | default('') }}"
+        parsed_route53_records: "{{ parsed_dns.stdout | from_json }}"
+        export_timestamp: "{{ lookup('pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ') }}"
+
+    - name: Ensure local generated directory exists
+      ansible.builtin.file:
+        path: "{{ generated_dir }}"
+        state: directory
+        mode: '0755'
+      delegate_to: localhost
+
+    - name: Write Route53 DNS & PTR sheet locally
+      ansible.builtin.template:
+        src: templates/route53-records.md.j2
+        dest: "{{ generated_file }}"
+        mode: '0644'
+      delegate_to: localhost
+
+    - name: Print next-step instructions
+      ansible.builtin.debug:
+        msg:
+          - "Route53 DNS & Outscale PTR guide written to: {{ generated_file }}"
+          - "1. Copy the A, MX, SPF, DKIM and DMARC records into AWS Route53 ({{ mail_domain }})."
+          - "2. Open a 3DS Outscale Support ticket for PTR: {{ mail_public_ip }} -> {{ mail_fqdn }}."
+          - "3. Run 'make mail-verify' to verify DNS propagation, TLS cert, and mail ports."
