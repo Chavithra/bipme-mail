@@ -15,6 +15,10 @@
     account_user: ""
     account_pass: ""
     account_desc: ""
+    # A real newline between NDJSON documents. Do not write "\n" inside a {{ }} expression in this
+    # YAML: it is lost when the folded scalar is templated, which glues both documents onto one line
+    # ("invalid plan NDJSON on line 1: trailing characters").
+    ndjson_newline: "\n"
 
   tasks:
     - name: Validate account_action
@@ -60,7 +64,7 @@
             single_account_plan: >-
               {{
                 ({"@type": "upsert", "object": "Domain", "matchOn": ["name"], "value": {"dom-primary": {"name": mail_domain, "enable": true}}} | tojson)
-                ~ "\n"
+                ~ ndjson_newline
                 ~ ({"@type": "upsert", "object": "Account", "matchOn": ["name", "domainId"], "value": {"acct-target": {"@type": "User", "name": target_local_user, "domainId": "#dom-primary", "description": account_desc if (account_desc | length > 0) else target_local_user, "credentials": {"0": {"@type": "Password", "secret": account_pass}}}}} | tojson)
               }}
           no_log: true
@@ -74,14 +78,31 @@
             STALWART_USER: "{{ mail_admin_user }}@{{ mail_domain }}"
             STALWART_PASSWORD: "{{ mail_admin_password }}"
           register: account_apply
+          # Guard against empty stdout (CLI error): fail with a readable message instead of
+          # "No last item, sequence was empty" from the changed_when expression.
           changed_when: >-
-            (account_apply.stdout_lines | last | from_json).done.created > 0 or
-            (account_apply.stdout_lines | last | from_json).done.destroyed > 0
+            account_apply.rc == 0 and
+            (account_apply.stdout_lines | length > 0) and
+            ((account_apply.stdout_lines | last | from_json).done.created > 0 or
+             (account_apply.stdout_lines | last | from_json).done.destroyed > 0)
+          failed_when: account_apply.rc != 0 or (account_apply.stdout_lines | length == 0)
+          # The plan is declarative (upsert), so retrying after a transient failure is safe.
+          until: account_apply is not failed
+          retries: 3
+          delay: 5
           no_log: true
 
         - name: Confirm account upsert
           ansible.builtin.debug:
             msg: "Account '{{ target_local_user }}@{{ mail_domain }}' is configured."
+      always:
+        - name: Show stalwart-cli apply error (stderr only; credentials stay hidden)
+          ansible.builtin.debug:
+            msg:
+              - "rc: {{ account_apply.rc | default('n/a') }}"
+              - "stderr: {{ account_apply.stderr | default('') }}"
+              - "stdout lines: {{ account_apply.stdout_lines | default([]) | length }}"
+          when: account_apply is defined and account_apply is failed
 
     - name: Remove an account
       when: account_action == 'remove'

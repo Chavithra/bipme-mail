@@ -12,11 +12,11 @@ This directory contains the Ansible playbooks that harden the Outscale Debian VM
 | :--- | :--- | :--- |
 | `mail-setup.yaml` | `make setup-apply` | Full orchestrator (`host-setup` → `stalwart-install` → `stalwart-configure` → `dns-export`) |
 | `host-setup.yaml` | `make setup-host-apply` | Wait for SSH/`cloud-init`, force IPv4 APT, install tools/`ufw`/`chrony`, set FQDN hostname, disable `exim4`/`postfix`/`sendmail`, configure UFW |
-| `stalwart-install.yaml` | `make setup-stalwart-install` | Install pinned `stalwart` (`v1.2.0`) & `stalwart-cli` (`v2.0.0`) binaries with SHA256 verification and `stalwart.service` |
-| `stalwart-configure.yaml` | `make setup-stalwart-configure` | First-time headless `Bootstrap`, idempotent `stalwart-cli apply`, retire `STALWART_RECOVERY_ADMIN` |
+| `stalwart-install.yaml` | `make setup-stalwart-install` | Install pinned `stalwart` (`v1.2.3`) & `stalwart-cli` (`v2.0.1`) binaries with SHA256 verification and `stalwart.service` |
+| `stalwart-configure.yaml` | `make setup-stalwart-configure` | First-time headless `Bootstrap`, idempotent `stalwart-cli apply` (listeners, Web UI policy, domain, accounts, AWS SES relay route), retire `STALWART_RECOVERY_ADMIN` |
 | `dns-export.yaml` | `make setup-dns-export` | Fetch live DKIM & zone data and render `generated/route53-records.md` locally |
 | `account-manage.yaml` | `make mail-account-{list,add,remove}` | Day-2 mailbox management |
-| `verify.yaml` | `make mail-verify` | Check service state, listening sockets (`8080` loopback-only), `Http.allowedEndpoints`, DNS (`A`/`MX`/`SPF`/`DKIM`/`DMARC`/`PTR`), TLS cert, and outbound port `25` |
+| `verify.yaml` | `make mail-verify` | Check service state, listening sockets (`8080` loopback-only), `Http.allowedEndpoints`, DNS (`A`/`MX`/`SPF`/`DKIM`/`DMARC`/`PTR`), TLS cert, the AWS SES relay route and a TLS connection to the SES endpoint, and outbound port `25` (informational) |
 
 ---
 

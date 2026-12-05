@@ -6,7 +6,10 @@
   "submission": {"name": "submission", "protocol": "smtp", "bind": {"0.0.0.0:587": true}, "useTls": true, "implicitTls": false},
   "imaps": {"name": "imaps", "protocol": "imap", "bind": {"0.0.0.0:993": true}, "useTls": true, "implicitTls": true}
 } -%}
-{{ {"@type": "reconcile", "object": "NetworkListener", "matchOn": ["name"], "value": listeners} | tojson }}
+{#- NDJSON: one document per line. Every document ends with an explicit "\n" and all block tags strip
+    their surrounding whitespace, so the output is identical whether or not the renderer enables
+    trim_blocks (Ansible's template module does, a plain Jinja environment does not). -#}
+{{ ({"@type": "reconcile", "object": "NetworkListener", "matchOn": ["name"], "value": listeners} | tojson) ~ "\n" -}}
 {%- set cidrs = admin_allowed_ip_ranges | default([]) -%}
 {%- if stalwart_webui_access == 'public' -%}
 {%- set http_val = {"enableHsts": true, "redirectRoot": "/admin", "allowedEndpoints": {"else": "200"}} -%}
@@ -18,9 +21,11 @@
 {%- set http_val = {"enableHsts": true, "redirectRoot": "/admin", "allowedEndpoints": {"match": {"0": {"if": ns_http.conds | join(" || "), "then": "200"}}, "else": "404"}} -%}
 {%- else -%}
 {%- set http_val = {"enableHsts": true, "redirectRoot": none, "allowedEndpoints": {"else": "404"}} -%}
-{%- endif %}
-{{ {"@type": "update", "object": "Http", "value": http_val} | tojson }}
-{{ {"@type": "upsert", "object": "Domain", "matchOn": ["name"], "value": {"dom-primary": {"name": mail_domain, "description": team_name ~ " mail domain", "enable": true}}} | tojson }}
+{%- endif -%}
+{{ ({"@type": "update", "object": "Http", "value": http_val} | tojson) ~ "\n" -}}
+{#- DKIM keys are managed by hand (none exist, see the DkimSignature reconcile below): AWS SES signs outgoing
+    mail with Easy DKIM and rejects messages that already carry more than one DKIM-Signature header. -#}
+{{ ({"@type": "upsert", "object": "Domain", "matchOn": ["name"], "value": {"dom-primary": {"name": mail_domain, "description": team_name ~ " mail domain", "enable": true, "dkimManagement": {"@type": "Manual"}}}} | tojson) ~ "\n" -}}
 {%- set ns_accts = namespace(items={
   "acct-admin": {
     "@type": "User",
@@ -53,5 +58,24 @@
 {%- endif -%}
 {%- set ns_accts.items = ns_accts.items | combine({("acct-" ~ loop.index): entry}) -%}
 {%- endif -%}
-{%- endfor %}
-{{ {"@type": "upsert", "object": "Account", "matchOn": ["name", "domainId"], "value": ns_accts.items} | tojson }}
+{%- endfor -%}
+{{ ({"@type": "upsert", "object": "Account", "matchOn": ["name", "domainId"], "value": ns_accts.items} | tojson) ~ "\n" -}}
+{#- Outbound: every recipient outside the local domains is relayed through AWS SES. -#}
+{%- set ses_port = ses_smtp_port | int -%}
+{{ ({"@type": "upsert", "object": "MtaRoute", "matchOn": ["name"], "value": {"route-ses": {
+  "@type": "Relay",
+  "name": "ses",
+  "description": "AWS SES SMTP relay",
+  "host": ses_smtp_host,
+  "port": ses_port,
+  "protocol": "smtp",
+  "implicitTls": ses_port in [465, 2465],
+  "allowInvalidCerts": false,
+  "auth": {"@type": "Basic", "username": ses_smtp_username, "secret": {"@type": "Value", "secret": ses_smtp_password}}
+}}} | tojson) ~ "\n" -}}
+{{ ({"@type": "update", "object": "MtaOutboundStrategy", "value": {"route": {
+  "match": {"0": {"if": "is_local_domain(rcpt_domain)", "then": "'local'"}},
+  "else": "'ses'"
+}}} | tojson) ~ "\n" -}}
+{#- No Stalwart DKIM keys at all, so neither user mail nor DSNs, reports or Sieve messages get signed here. -#}
+{{ ({"@type": "reconcile", "object": "DkimSignature", "matchOn": ["domainId", "selector"], "value": {}} | tojson) ~ "\n" -}}

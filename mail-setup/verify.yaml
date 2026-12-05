@@ -1,5 +1,5 @@
 ---
-# Non-destructive health, security, DNS, TLS, and outbound port 25 verification.
+# Non-destructive health, security, DNS, TLS, AWS SES relay, and outbound port 25 verification.
 - name: Verify Stalwart mail server health and DNS readiness
   hosts: mail
   gather_facts: false
@@ -56,6 +56,73 @@
           - (stalwart_webui_access != 'admin_cidrs') or (http_allowed_endpoints.else | default('') == '404')
           - (stalwart_webui_access != 'public') or (http_allowed_endpoints.else | default('') == '200')
         fail_msg: "Http.allowedEndpoints ({{ http_allowed_endpoints }}) does not match stalwart_webui_access={{ stalwart_webui_access }}."
+
+    - name: Query the AWS SES relay route from Stalwart
+      ansible.builtin.command:
+        cmd: "/usr/local/bin/stalwart-cli query MtaRoute --where name=ses --fields id,name --json"
+      environment:
+        STALWART_URL: "{{ stalwart_local_url }}"
+        STALWART_USER: "{{ mail_admin_user }}@{{ mail_domain }}"
+        STALWART_PASSWORD: "{{ mail_admin_password }}"
+      register: ses_route_q
+      changed_when: false
+      no_log: true
+
+    - name: Fetch the AWS SES relay route
+      ansible.builtin.command:
+        cmd: "/usr/local/bin/stalwart-cli get MtaRoute {{ (ses_route_q.stdout_lines | first | from_json).id }} --json"
+      environment:
+        STALWART_URL: "{{ stalwart_local_url }}"
+        STALWART_USER: "{{ mail_admin_user }}@{{ mail_domain }}"
+        STALWART_PASSWORD: "{{ mail_admin_password }}"
+      register: ses_route_obj
+      when: ses_route_q.stdout_lines | length > 0
+      changed_when: false
+      no_log: true
+
+    - name: Fetch MtaOutboundStrategy
+      ansible.builtin.command:
+        cmd: "/usr/local/bin/stalwart-cli get MtaOutboundStrategy --json"
+      environment:
+        STALWART_URL: "{{ stalwart_local_url }}"
+        STALWART_USER: "{{ mail_admin_user }}@{{ mail_domain }}"
+        STALWART_PASSWORD: "{{ mail_admin_password }}"
+      register: outbound_strategy
+      changed_when: false
+      no_log: true
+
+    - name: List Stalwart DKIM keys (AWS SES rejects mail with more than one DKIM-Signature)
+      ansible.builtin.command:
+        cmd: "/usr/local/bin/stalwart-cli query DkimSignature --fields id --json"
+      environment:
+        STALWART_URL: "{{ stalwart_local_url }}"
+        STALWART_USER: "{{ mail_admin_user }}@{{ mail_domain }}"
+        STALWART_PASSWORD: "{{ mail_admin_password }}"
+      register: dkim_keys_q
+      changed_when: false
+      no_log: true
+
+    - name: Parse AWS SES relay configuration
+      ansible.builtin.set_fact:
+        ses_route: "{{ (ses_route_obj.stdout | from_json) if (ses_route_obj.stdout | default('') | length > 0) else {} }}"
+        outbound_route_rule: "{{ (outbound_strategy.stdout | from_json).route | default({}) }}"
+        ses_implicit_tls: "{{ (ses_smtp_port | int) in [465, 2465] }}"
+      no_log: true
+
+    - name: Probe TLS connection to the AWS SES SMTP endpoint
+      ansible.builtin.shell: |
+        set -o pipefail
+        if [ "{{ ses_implicit_tls }}" = "True" ]; then STARTTLS=""; else STARTTLS="-starttls smtp"; fi
+        if out="$(echo QUIT | timeout 15 openssl s_client -connect {{ ses_smtp_host }}:{{ ses_smtp_port }} \
+            -servername {{ ses_smtp_host }} $STARTTLS -verify_return_error -brief 2>&1)"; then
+          echo "OK ($(printf '%s\n' "$out" | grep -m1 'Protocol version' | sed 's/.*: //'))"
+        else
+          echo "FAILED ($(printf '%s\n' "$out" | tail -n 2 | tr '\n' ' '))"
+        fi
+      args:
+        executable: /bin/bash
+      register: ses_tls_probe
+      changed_when: false
 
     - name: Query primary domain DKIM selectors from Stalwart
       ansible.builtin.command:
@@ -121,6 +188,7 @@
       register: tls_check
       changed_when: false
 
+    # Informational only: outgoing mail leaves through AWS SES, port 25 only has to accept inbound mail.
     - name: Probe outbound TCP port 25 connectivity
       ansible.builtin.command:
         argv:
@@ -142,7 +210,28 @@
           - "Service status      : {{ svc_status.stdout | trim }}"
           - "Listening sockets   : 25, 443, 465, 587, 993 active; 8080 bound to 127.0.0.1 only"
           - "Admin WebUI policy  : {{ stalwart_webui_access }} ({{ http_allowed_endpoints }})"
-          - "Outbound TCP 25     : {{ port25_probe.stdout | trim }}"
+          - "SES relay route     : {{ (ses_route.host ~ ':' ~ ses_route.port ~ (' implicit TLS' if ses_route.implicitTls | default(false) else ' STARTTLS')) if ses_route else 'MISSING' }}"
+          - "Outbound route rule : {{ outbound_route_rule }}"
+          - "SES endpoint TLS    : {{ ses_tls_probe.stdout | trim }}"
+          - "Stalwart DKIM keys  : {{ dkim_keys_q.stdout_lines | length }} (expected 0: AWS SES signs with Easy DKIM)"
+          - "Outbound TCP 25     : {{ port25_probe.stdout | trim }} (informational: outgoing mail uses AWS SES)"
           - "TLS Cert (465)      : {{ tls_check.stdout_lines | join(' | ') }}"
           - "Public DNS checks   : {{ dns_checks.stdout_lines }}"
-          - "Note: If PTR still resolves to *.compute.outscale.com or TLS is not yet Let's Encrypt, complete Route53 DNS + Outscale PTR ticket first."
+          - "Note: If TLS is not yet Let's Encrypt, complete the Route53 DNS records first. SES identity/DKIM records are managed in the AWS console."
+
+    - name: Assert outbound mail is relayed through AWS SES
+      ansible.builtin.assert:
+        that:
+          - ses_route | length > 0
+          - ses_route.host | default('') == ses_smtp_host
+          - (ses_route.port | default(0) | int) == (ses_smtp_port | int)
+          - (ses_route.implicitTls | default(false) | bool) == (ses_implicit_tls | bool)
+          - (ses_route.auth | default({}))['@type'] | default('') == 'Basic'
+          - outbound_route_rule.else | default('') == "'ses'"
+          - ses_tls_probe.stdout is match('^OK')
+          - dkim_keys_q.stdout_lines | length == 0
+        fail_msg: >-
+          AWS SES relay check failed. Route: {{ 'present' if ses_route else 'MISSING' }}; route rule:
+          {{ outbound_route_rule }}; SES TLS probe: {{ ses_tls_probe.stdout | trim }};
+          Stalwart DKIM keys: {{ dkim_keys_q.stdout_lines | length }} (must be 0).
+          Re-run 'make setup-stalwart-configure' and check the ses_* settings in vars.yaml.

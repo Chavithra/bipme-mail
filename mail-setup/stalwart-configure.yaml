@@ -23,6 +23,20 @@
           Check mail-setup/group_vars/all/vars.yaml: ensure mail_admin_password is changed
           from the example placeholder (>= 8 chars) and stalwart_webui_access is valid.
 
+    - name: Validate AWS SES SMTP relay settings
+      ansible.builtin.assert:
+        that:
+          - ses_smtp_host | default('') is match('^email-smtp[.][a-z0-9-]+[.]amazonaws[.]com$')
+          - (ses_smtp_port | default(0) | int) in [25, 587, 2587, 465, 2465]
+          - ses_smtp_username | default('') | length > 0
+          - ses_smtp_password | default('') | length > 0
+          - not (ses_smtp_username is match('^CHANGE_ME'))
+          - not (ses_smtp_password is match('^CHANGE_ME'))
+        fail_msg: >-
+          Check the AWS SES section of mail-setup/group_vars/all/vars.yaml: ses_smtp_host must be
+          email-smtp.<region>.amazonaws.com, ses_smtp_port one of 25/587/2587/465/2465, and
+          ses_smtp_username / ses_smtp_password the SES SMTP credentials (not the CHANGE_ME placeholders).
+
     - name: Validate configured mail_accounts entries
       ansible.builtin.assert:
         that:
@@ -86,7 +100,7 @@
               --field defaultHostname={{ mail_fqdn }}
               --field defaultDomain={{ mail_domain }}
               --field requestTlsCertificate=true
-              --field generateDkimKeys=true
+              --field generateDkimKeys=false
               --field 'dataStore={"@type":"RocksDb","path":"/var/lib/stalwart/"}'
               --field 'blobStore={"@type":"Default"}'
               --field 'searchStore={"@type":"Default"}'
@@ -141,6 +155,58 @@
         active_cli_pass: "{{ bootstrap_admin_password if (not stalwart_config_stat.stat.exists) else mail_admin_password }}"
       no_log: true
 
+    # Re-run after an interrupted first run: Stalwart is bootstrapped but the permanent admin account
+    # may not exist yet (the plan that creates it failed) and the ephemeral bootstrap password is lost.
+    # STALWART_RECOVERY_ADMIN stays in stalwart.env until the hardened env is written below, so fall
+    # back to it when the permanent admin cannot log in.
+    - name: Probe permanent admin login (re-runs only)
+      ansible.builtin.command:
+        cmd: "/usr/local/bin/stalwart-cli query Domain --json"
+      environment:
+        STALWART_URL: "{{ stalwart_local_url }}"
+        STALWART_USER: "{{ mail_admin_user }}@{{ mail_domain }}"
+        STALWART_PASSWORD: "{{ mail_admin_password }}"
+      register: permanent_login
+      when: stalwart_config_stat.stat.exists
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Read leftover recovery admin from stalwart.env
+      ansible.builtin.slurp:
+        src: /etc/stalwart/stalwart.env
+      register: leftover_env
+      when: stalwart_config_stat.stat.exists and (permanent_login.rc | default(0)) != 0
+      no_log: true
+
+    - name: Fall back to the leftover recovery admin credentials
+      ansible.builtin.set_fact:
+        active_cli_user: "{{ (recovery_line | first).split('=', 1)[1].split(':', 1)[0] }}"
+        active_cli_pass: "{{ (recovery_line | first).split('=', 1)[1].split(':', 1)[1] }}"
+      vars:
+        recovery_line: "{{ (leftover_env.content | b64decode).splitlines() | select('match', '^STALWART_RECOVERY_ADMIN=.+:.+') | list }}"
+      when:
+        - leftover_env is defined
+        - leftover_env is not skipped
+        - recovery_line | length > 0
+      no_log: true
+
+    # An open TCP port does not mean the management API is ready: right after a restart Stalwart is
+    # still busy (web UI download, spam rules, ACME orders). Wait for a real authenticated API call.
+    - name: Wait until the Stalwart management API answers authenticated requests
+      ansible.builtin.command:
+        cmd: "/usr/local/bin/stalwart-cli query Domain --json"
+      environment:
+        STALWART_URL: "{{ stalwart_local_url }}"
+        STALWART_USER: "{{ active_cli_user }}"
+        STALWART_PASSWORD: "{{ active_cli_pass }}"
+      register: api_ready
+      until: api_ready.rc == 0
+      retries: 20
+      delay: 3
+      changed_when: false
+      no_log: true
+
     - name: Apply declarative Stalwart NDJSON configuration plan
       block:
         - name: Render declarative NDJSON plan
@@ -160,19 +226,47 @@
             STALWART_USER: "{{ active_cli_user }}"
             STALWART_PASSWORD: "{{ active_cli_pass }}"
           register: apply_result
+          # Guard against empty stdout (CLI error): fail with a readable message instead of
+          # "No last item, sequence was empty" from the changed_when expression.
           changed_when: >-
-            (apply_result.stdout_lines | last | from_json).done.created > 0 or
-            (apply_result.stdout_lines | last | from_json).done.destroyed > 0
-          failed_when: apply_result.rc != 0
+            apply_result.rc == 0 and
+            (apply_result.stdout_lines | length > 0) and
+            ((apply_result.stdout_lines | last | from_json).done.created > 0 or
+             (apply_result.stdout_lines | last | from_json).done.destroyed > 0)
+          failed_when: apply_result.rc != 0 or (apply_result.stdout_lines | length == 0)
+          # The plan is declarative (reconcile/upsert), so retrying after a transient failure is safe.
+          until: apply_result is not failed
+          retries: 4
+          delay: 5
           no_log: true
       always:
+        - name: Show stalwart-cli apply error (stderr only; credentials stay hidden)
+          ansible.builtin.debug:
+            msg:
+              - "rc: {{ apply_result.rc | default('n/a') }}"
+              - "stderr: {{ apply_result.stderr | default('') }}"
+              - "stdout lines: {{ apply_result.stdout_lines | default([]) | length }}"
+          when: apply_result is defined and apply_result is failed
+
         - name: Remove temporary NDJSON plan containing credentials
           ansible.builtin.file:
             path: "{{ stalwart_plan_path }}"
             state: absent
 
+    # An upsert reports every matched object as "updated" on each run, so apply_result cannot tell
+    # whether the SES route really changed. Route settings only load on restart: track them by checksum.
+    - name: Record checksum of the applied AWS SES relay settings
+      ansible.builtin.copy:
+        dest: /etc/stalwart/.ses-relay.sha256
+        content: "{{ [ses_smtp_host, ses_smtp_port | string, ses_smtp_username, ses_smtp_password] | join('\n') | hash('sha256') }}\n"
+        owner: root
+        group: root
+        mode: '0600'
+      register: ses_relay_marker
+      no_log: true
+
     # -----------------------------------------------------------------------
-    # Retire STALWART_RECOVERY_ADMIN and activate listener changes
+    # Retire STALWART_RECOVERY_ADMIN and activate listener and relay changes
     # -----------------------------------------------------------------------
     - name: Write hardened stalwart.env without STALWART_RECOVERY_ADMIN
       ansible.builtin.template:
@@ -185,11 +279,13 @@
         stalwart_recovery_admin: ""
       register: env_final
 
-    - name: Restart stalwart to apply listener bindings and retire recovery admin
+    - name: Restart stalwart to apply listener bindings, SES relay and retire recovery admin
       ansible.builtin.systemd:
         name: stalwart
         state: restarted
-      when: env_final.changed or apply_result.changed or (not stalwart_config_stat.stat.exists)
+      when: >-
+        env_final.changed or apply_result.changed or ses_relay_marker.changed
+        or (not stalwart_config_stat.stat.exists)
 
     - name: Wait for Stalwart management API after restart
       ansible.builtin.wait_for:
@@ -204,5 +300,9 @@
         STALWART_URL: "{{ stalwart_local_url }}"
         STALWART_USER: "{{ mail_admin_user }}@{{ mail_domain }}"
         STALWART_PASSWORD: "{{ mail_admin_password }}"
+      register: admin_login
+      until: admin_login.rc == 0
+      retries: 20
+      delay: 3
       changed_when: false
       no_log: true

@@ -252,6 +252,33 @@ def valid_admin_password(value: str) -> str:
     return value
 
 
+SES_PORTS = ("587", "2587", "465", "2465", "25")
+
+
+def valid_ses_host(value: str) -> str:
+    if not re.fullmatch(r"email-smtp\.[a-z0-9-]+\.amazonaws\.com", value):
+        raise ValueError("expected an SES SMTP endpoint such as email-smtp.eu-west-3.amazonaws.com.")
+    return value
+
+
+def valid_ses_port(value: str) -> str:
+    if value not in SES_PORTS:
+        raise ValueError(f"must be one of: {', '.join(SES_PORTS)} (587/2587 STARTTLS, 465/2465 implicit TLS).")
+    return value
+
+
+def valid_ses_username(value: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9]+", value):
+        raise ValueError("unexpected characters - paste the SES SMTP user name exactly as shown in the AWS console.")
+    return value
+
+
+def valid_ses_password(value: str) -> str:
+    if any(bad in value for bad in ('"', "\\", "{{", "{%")) or any(ch.isspace() for ch in value):
+        raise ValueError("must not contain spaces, double quotes, backslashes or '{{' / '{%'.")
+    return value
+
+
 def generate_strong_password() -> str:
     alphabet = string.ascii_letters + string.digits
     while True:
@@ -448,6 +475,31 @@ def build_sections(files: Files) -> List[Section]:
                 secret=True, generate=generate_strong_password,
             ),
         ]),
+        Section("AWS SES relay", [
+            Setting(
+                "ses_host", "SES SMTP endpoint", valid_ses_host,
+                [Target(f.setup_vars, "ses_smtp_host")],
+                hint="All outgoing mail is relayed through AWS SES: email-smtp.<region>.amazonaws.com.",
+                fallback="email-smtp.eu-west-3.amazonaws.com",
+            ),
+            Setting(
+                "ses_port", "SES SMTP port", valid_ses_port,
+                [Target(f.setup_vars, "ses_smtp_port")],
+                hint="587 (STARTTLS, recommended), 2587, 465 or 2465 (implicit TLS).",
+                fallback="587",
+            ),
+            Setting(
+                "ses_username", "SES SMTP user name", valid_ses_username,
+                [Target(f.setup_vars, "ses_smtp_username")],
+                hint="SMTP credentials from the SES console (SMTP settings), created in the endpoint's region.",
+                placeholders=("CHANGE_ME_SES_SMTP_USERNAME",),
+            ),
+            Setting(
+                "ses_password", "SES SMTP password", valid_ses_password,
+                [Target(f.setup_vars, "ses_smtp_password")],
+                placeholders=("CHANGE_ME_SES_SMTP_PASSWORD",), secret=True,
+            ),
+        ]),
     ]
 
 
@@ -540,7 +592,7 @@ def next_steps(files: Files) -> str:
         (f"set -a; . {files.env.path}; set +a", "export Outscale credentials"),
         ("make infra-init infra-apply", "phase 1: provision Outscale Debian VM & Flexible IP"),
         ("make setup-apply", "phase 2: harden host, install/configure Stalwart, export Route53 DNS"),
-        ("make mail-verify", "phase 3: verify ports, DNS (A/MX/SPF/DKIM/DMARC/PTR), TLS & port 25"),
+        ("make mail-verify", "phase 3: verify ports, DNS (A/MX/SPF/DKIM/DMARC/PTR), TLS & SES relay"),
     ]
     width = max(len(command) for command, _ in steps)
     return "\n".join(f"  {command.ljust(width)}   # {comment}" for command, comment in steps)

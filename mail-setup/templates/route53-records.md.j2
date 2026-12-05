@@ -22,7 +22,9 @@ Add or update the following records in your **`{{ mail_domain }}`** hosted zone 
 
 ---
 
-## 2. 3DS Outscale Reverse DNS (PTR) Support Request
+## 2. 3DS Outscale Reverse DNS (PTR) Support Request (optional)
+
+Outgoing mail is relayed through AWS SES (`{{ ses_smtp_host }}`), so the PTR of this IP and outbound TCP port 25 do not affect delivery. The SES identity and its Easy DKIM `CNAME` records are managed in the AWS console and are not listed above. Keep this ticket for the day you switch back to direct delivery.
 
 Outscale does not expose custom PTR configuration via Terraform/API. Once you have created the **`A`** record (`{{ mail_fqdn }} -> {{ mail_public_ip }}`) above, open a support ticket with **3DS Outscale** using this template:
 
@@ -56,7 +58,7 @@ For reference, this is the exact BIND zone text returned by Stalwart for `{{ mai
 
 ## 4. Next Step
 
-Once Route53 records have propagated (and after submitting your PTR request), run:
+Once Route53 records have propagated and the AWS SES identity is verified, run:
 
 ```bash
 make mail-verify

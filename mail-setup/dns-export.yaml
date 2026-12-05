@@ -1,5 +1,5 @@
 ---
-# Export live DNS records (including Stalwart's generated DKIM keys) into
+# Export live DNS records (from Stalwart's zone data; DKIM is signed by AWS SES) into
 # bipme-mail/generated/route53-records.md for manual Route53 configuration.
 - name: Export Route53 DNS records and Outscale PTR guide
   hosts: mail
@@ -79,8 +79,20 @@
 
             # Join multi-line parenthesized BIND entries before parsing lines
             collapsed = re.sub(r'\(\s*([^)]*?)\s*\)', lambda m: re.sub(r'\s+', ' ', m.group(1)), zone, flags=re.S)
+
+            def strip_comment(text):
+                # ';' starts a BIND comment only outside double quotes (DKIM values contain ';').
+                out, in_quotes = [], False
+                for ch in text:
+                    if ch == '"':
+                        in_quotes = not in_quotes
+                    if ch == ';' and not in_quotes:
+                        break
+                    out.append(ch)
+                return ''.join(out).strip()
+
             for line in collapsed.splitlines():
-                line = line.split(';', 1)[0].strip()
+                line = strip_comment(line)
                 if not line or line.startswith('$'):
                     continue
                 m = re.match(r'^(\S+)\s+(?:(\d+)\s+)?(?:IN\s+)?(TXT|MX|SRV|CNAME|CAA)\s+(.+)$', line, re.I)
@@ -88,7 +100,12 @@
                     continue
                 rname, rttl, rtype, rval = m.group(1), int(m.group(2) or 300), m.group(3).upper(), m.group(4).strip()
                 full_name = norm_name(rname)
-                if rtype == 'TXT':
+                if rtype == 'CNAME':
+                    # autoconfig / autodiscover / mta-sts / ua-auto-config -> mail host.
+                    # Stalwart's ACME order includes these names, so they must resolve or the
+                    # whole Let's Encrypt order (including the mail host) is rejected.
+                    records.append({"name": full_name, "type": "CNAME", "ttl": rttl, "value": rval.rstrip('.') + '.'})
+                elif rtype == 'TXT':
                     if '_domainkey' in full_name:
                         records.append({"name": full_name, "type": "TXT", "ttl": rttl, "value": r53_quote(rval)})
                     elif 'v=spf1' in rval.lower():
@@ -138,6 +155,6 @@
       ansible.builtin.debug:
         msg:
           - "Route53 DNS & Outscale PTR guide written to: {{ generated_file }}"
-          - "1. Copy the A, MX, SPF, DKIM and DMARC records into AWS Route53 ({{ mail_domain }})."
-          - "2. Open a 3DS Outscale Support ticket for PTR: {{ mail_public_ip }} -> {{ mail_fqdn }}."
-          - "3. Run 'make mail-verify' to verify DNS propagation, TLS cert, and mail ports."
+          - "1. Copy ALL records (A, MX, SPF, DMARC and the autoconfig/autodiscover/mta-sts/ua-auto-config CNAMEs) into AWS Route53 ({{ mail_domain }}). The CNAMEs are required: Stalwart's Let's Encrypt order includes those names and fails without them."
+          - "2. Verify the {{ mail_domain }} identity in AWS SES (Easy DKIM CNAMEs) and leave the SES sandbox; outgoing mail is relayed through {{ ses_smtp_host }}. The Outscale PTR ticket is optional."
+          - "3. Run 'make mail-verify' to verify DNS propagation, TLS cert, mail ports and the SES relay."

@@ -6,11 +6,11 @@ deployment_env: "production"
 # ---------------------------------------------------------------------------
 # Pinned Stalwart Releases — see stalwart-install.yaml
 # ---------------------------------------------------------------------------
-stalwart_version: "v1.2.0"
-stalwart_sha256: "ee79b1552acc3c89e4354405c7a716874826e4db7537a4b32c7b1677e08688c8"
+stalwart_version: "v1.2.3"
+stalwart_sha256: "273cc4f2f2ae7aa9a72ae50eddc6a6159148e45e17fc41a3546244fbc4588aff"
 
-stalwart_cli_version: "v2.0.0"
-stalwart_cli_sha256: "1cd3da6a9d7c0153a660346314e09d6e0536ab9b0440bf123a56d16d680926d2"
+stalwart_cli_version: "v2.0.1"
+stalwart_cli_sha256: "e2a4eaaeeedda22333fb971cc3f98a41743aa1946fbfefd2f23c4e37fccc81de"
 
 # ---------------------------------------------------------------------------
 # Administration & Web UI Exposure
@@ -26,6 +26,18 @@ stalwart_webui_access: "admin_cidrs"
 mail_admin_user: "postmaster"
 mail_admin_password: "CHANGE_ME_STRONG_ADMIN_PASSWORD"
 mail_admin_description: "Mail Administrator"
+
+# ---------------------------------------------------------------------------
+# AWS SES SMTP Relay (outbound)
+# ---------------------------------------------------------------------------
+# All mail for non-local domains leaves through AWS SES. The SES identity, DKIM,
+# production access and SMTP credentials are set up by hand in the AWS console.
+# Use the SMTP credentials of the region named in ses_smtp_host
+# (email-smtp.<region>.amazonaws.com). Port: 587/2587 STARTTLS, 465/2465 implicit TLS.
+ses_smtp_host: "email-smtp.eu-west-3.amazonaws.com"
+ses_smtp_port: "587"
+ses_smtp_username: "CHANGE_ME_SES_SMTP_USERNAME"
+ses_smtp_password: "CHANGE_ME_SES_SMTP_PASSWORD"
 
 # ---------------------------------------------------------------------------
 # Additional Mailboxes (declarative)
