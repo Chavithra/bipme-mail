@@ -59,6 +59,15 @@
           ansible.builtin.set_fact:
             target_local_user: "{{ account_user.split('@')[0] if '@' in account_user else account_user }}"
 
+        - name: Resolve account description (env avoids Ansible -e splitting on spaces)
+          ansible.builtin.set_fact:
+            account_desc: >-
+              {{
+                lookup('env', 'BIPME_MAIL_ACCOUNT_DESC')
+                if (lookup('env', 'BIPME_MAIL_ACCOUNT_DESC') | default('', true) | trim | length > 0)
+                else (account_desc | default('', true))
+              }}
+
         - name: Build single-account NDJSON plan
           ansible.builtin.set_fact:
             single_account_plan: >-

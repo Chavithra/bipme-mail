@@ -187,8 +187,8 @@ mail-account-add: $(SETUP_PREREQS) ## Add or update a mail account (USER=noreply
 	@test -n "$(USER)" -a -n "$(PASS)" || { \
 	  echo "usage: make mail-account-add USER=noreply PASS='<strong-password>' [DESC='Description']" >&2; \
 	  exit 1; }
-	$(ANSIBLE_PLAYBOOK) -i $(SETUP_HOSTS) $(SETUP_DIR)/account-manage.yaml \
-	  -e account_action=add -e account_user='$(USER)' -e account_pass='$(PASS)' -e account_desc='$(DESC)' $(ANSIBLE_ARGS)
+	BIPME_MAIL_ACCOUNT_DESC='$(DESC)' $(ANSIBLE_PLAYBOOK) -i $(SETUP_HOSTS) $(SETUP_DIR)/account-manage.yaml \
+	  -e account_action=add -e account_user='$(USER)' -e account_pass='$(PASS)' $(ANSIBLE_ARGS)
 
 mail-account-remove: $(SETUP_PREREQS) ## Delete a mail account (USER=name CONFIRM=yes)
 	@test -n "$(USER)" || { \
